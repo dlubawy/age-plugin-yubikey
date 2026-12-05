@@ -1,0 +1,253 @@
+use std::fmt;
+
+use age_core::{
+    format::{FileKey, Stanza},
+    primitives::{bech32_encode_to_fmt, hpke_open, hpke_seal},
+    secrecy::ExposeSecret,
+};
+use base64::{Engine, prelude::BASE64_STANDARD_NO_PAD};
+use hpke::{Deserializable, Serializable};
+use ml_kem::{
+    Kem as KemCore, MlKem768,
+    kem::{FromSeed, KeyExport},
+};
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
+use sha2::{Digest, Sha256};
+use x509_cert::spki::SubjectPublicKeyInfoRef;
+use yubikey::Certificate;
+
+use crate::{
+    key::{self, Connection},
+    native::{StanzaVersion, YubiKeyKemPrivateKey, mlkem768p256tag, stanza_tag},
+    recipient::{TAG_BYTES, static_tag},
+    util::base64_arg,
+};
+
+pub(super) mod kem;
+pub(crate) mod storage;
+
+const RECIPIENT_PREFIX: bech32::Hrp = bech32::Hrp::parse_unchecked("age1tagpq");
+
+/// The X-Wing encapsulated key is the concatenation of the ML-KEM-768 ciphertext
+/// (1088 bytes) and the ephemeral X25519 public key (32 bytes).
+const ENC_BYTES: usize = 1120;
+
+impl StanzaVersion {
+    pub(super) fn mlkem768x25519tag_recipient_tag(self) -> &'static str {
+        match self {
+            Self::V1 => "mlkem768x25519tag",
+            Self::V2 => "mlkem768x25519tagv2",
+        }
+    }
+
+    pub(super) fn mlkem768x25519tag_salt(self) -> &'static str {
+        match self {
+            Self::V1 => "age-encryption.org/mlkem768x25519tag",
+            Self::V2 => "age-encryption.org/mlkem768x25519tagv2",
+        }
+    }
+}
+
+type Kem = kem::XWing;
+
+pub(crate) fn expand_pq_key(
+    seed: &[u8; 64],
+) -> (
+    <MlKem768 as KemCore>::DecapsulationKey,
+    <MlKem768 as KemCore>::EncapsulationKey,
+) {
+    MlKem768::from_seed(seed.into())
+}
+
+/// A tagged age recipient type for hybrid X-Wing (ML-KEM-768 + X25519) keys, designed
+/// for hardware keys where decryption may require user presence.
+///
+/// The X25519 half of the keypair is generated on and never leaves the YubiKey; only
+/// the ML-KEM-768 seed is stored in the slot's piv-data object.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Recipient(<Kem as hpke::Kem>::PublicKey);
+
+impl fmt::Display for Recipient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        bech32_encode_to_fmt(f, RECIPIENT_PREFIX, &self.0.to_bytes())
+    }
+}
+
+impl fmt::Debug for Recipient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Recipient({self})")
+    }
+}
+
+impl Recipient {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        <Kem as hpke::Kem>::PublicKey::from_bytes(bytes).ok().map(Self)
+    }
+
+    pub(crate) fn from_certificate(cert: &Certificate) -> Option<Self> {
+        let mut extensions = cert
+            .cert
+            .tbs_certificate()
+            .extensions()?
+            .iter()
+            .filter(|ext| ext.extn_id == mlkem768p256tag::storage::PUBLIC_KEY_EXTENSION_OID);
+        let extension = extensions.next()?;
+        if !extension.critical || extensions.next().is_some() {
+            return None;
+        }
+
+        Self::from_spki(cert.subject_pki(), storage::public_key(extension.extn_value.as_bytes())?)
+    }
+
+    pub(crate) fn from_spki(
+        spki: SubjectPublicKeyInfoRef<'_>,
+        ek_pq: <MlKem768 as KemCore>::EncapsulationKey,
+    ) -> Option<Self> {
+        let mut encoded = ek_pq.to_bytes().to_vec();
+        encoded.extend_from_slice(storage::x25519_pk(spki)?);
+
+        Self::from_bytes(&encoded)
+    }
+
+    pub(crate) fn stub_digest(&self) -> [u8; 32] {
+        Sha256::digest(self.0.to_bytes()).into()
+    }
+
+    pub(crate) fn static_tag(&self) -> [u8; TAG_BYTES] {
+        // The hybrid public key ends with the X25519 public key, which is what v1
+        // stanzas tag against.
+        static_tag(self.0.to_bytes().last_chunk::<32>().expect("hybrid public key length"))
+    }
+
+    pub(super) fn stanza_tag(
+        &self,
+        enc: &<Kem as hpke::Kem>::EncappedKey,
+        version: StanzaVersion,
+    ) -> [u8; TAG_BYTES] {
+        match version {
+            StanzaVersion::V1 => tag(enc, &self.static_tag(), version),
+            StanzaVersion::V2 => tag(enc, &Sha256::digest(self.0.to_bytes()), version),
+        }
+    }
+
+    pub(crate) fn wrap_file_key(&self, file_key: &FileKey) -> RecipientLine {
+        let version = StanzaVersion::V2;
+        let (enc, ct) = hpke_seal::<Kem, _>(
+            &self.0,
+            version.mlkem768x25519tag_salt().as_bytes(),
+            file_key.expose_secret(),
+            &mut UnwrapErr(SysRng),
+        );
+
+        RecipientLine {
+            version,
+            tag: self.stanza_tag(&enc, version),
+            enc,
+            ct,
+        }
+    }
+}
+
+fn tag(
+    enc: &<Kem as hpke::Kem>::EncappedKey,
+    recipient_hash: &[u8],
+    version: StanzaVersion,
+) -> [u8; TAG_BYTES] {
+    let mut ikm = enc.to_bytes().to_vec();
+    ikm.extend_from_slice(recipient_hash);
+
+    stanza_tag(&ikm, version.mlkem768x25519tag_salt())
+}
+
+#[derive(Clone)]
+pub(crate) struct RecipientLine {
+    version: StanzaVersion,
+    tag: [u8; TAG_BYTES],
+    enc: <Kem as hpke::Kem>::EncappedKey,
+    ct: Vec<u8>,
+}
+
+impl From<RecipientLine> for Stanza {
+    fn from(r: RecipientLine) -> Self {
+        Stanza {
+            tag: r.version.mlkem768x25519tag_recipient_tag().to_owned(),
+            args: vec![
+                BASE64_STANDARD_NO_PAD.encode(r.tag),
+                BASE64_STANDARD_NO_PAD.encode(r.enc.to_bytes()),
+            ],
+            body: r.ct,
+        }
+    }
+}
+
+impl RecipientLine {
+    pub(crate) fn from_stanza(s: &Stanza) -> Option<Result<Self, ()>> {
+        let version = match s.tag.as_str() {
+            "mlkem768x25519tag" => StanzaVersion::V1,
+            "mlkem768x25519tagv2" => StanzaVersion::V2,
+            _ => return None,
+        };
+
+        let (tag, enc) = match &s.args[..] {
+            [encoded_tag, encoded_enc] => (
+                base64_arg(encoded_tag, [0; TAG_BYTES]),
+                base64_arg(encoded_enc, [0; ENC_BYTES])
+                    .and_then(|bytes| <Kem as hpke::Kem>::EncappedKey::from_bytes(&bytes[..]).ok()),
+            ),
+            _ => (None, None),
+        };
+
+        Some(match (tag, enc) {
+            (Some(tag), Some(epk_bytes)) => Ok(RecipientLine {
+                version,
+                tag,
+                enc: epk_bytes,
+                ct: s.body.clone(),
+            }),
+            // Anything else indicates a structurally-invalid stanza.
+            _ => Err(()),
+        })
+    }
+
+    pub(crate) fn matches_stub(&self, stub: &key::Stub) -> bool {
+        match self.version {
+            StanzaVersion::V1 => {
+                stub.v2_digest(true).is_some()
+                    && self.tag == tag(&self.enc, &stub.short_tag(), self.version)
+            }
+            StanzaVersion::V2 => stub
+                .v2_digest(true)
+                .is_some_and(|digest| self.tag == tag(&self.enc, digest, self.version)),
+        }
+    }
+
+    pub(super) fn unwrap_file_key_internal<
+        K: hpke::Kem<EncappedKey = <Kem as hpke::Kem>::EncappedKey>,
+    >(
+        &self,
+        sk_recip: &K::PrivateKey,
+    ) -> Result<FileKey, ()> {
+        // > The identity implementation [...] MUST check that the body length is exactly
+        // > 32 bytes before attempting to decrypt it, to mitigate partitioning oracle
+        // > attacks.
+        if self.ct.len() != 32 {
+            return Err(());
+        }
+
+        // A failure to decrypt is fatal, because we assume that we won't
+        // encounter 32-bit collisions on the key tag embedded in the header.
+        hpke_open::<K>(
+            &self.enc,
+            sk_recip,
+            self.version.mlkem768x25519tag_salt().as_bytes(),
+            &self.ct,
+        )
+        .map_err(|_| ())
+        .map(|pt| FileKey::init_with_mut(|file_key| file_key.copy_from_slice(pt.expose_secret())))
+    }
+
+    pub(crate) fn unwrap_file_key(&self, conn: &mut Connection) -> Result<FileKey, ()> {
+        self.unwrap_file_key_internal::<kem::YubiKeyMlKem768X25519>(&YubiKeyKemPrivateKey::new(conn))
+    }
+}
+

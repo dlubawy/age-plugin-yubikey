@@ -15,6 +15,7 @@ use std::iter;
 use std::os::unix::net::UnixStream;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
+use ml_kem::{DecapsulationKey, MlKem768};
 use x509_cert::der::{oid::ObjectIdentifier, referenced::OwnedToRef};
 use yubikey::{
     Key, MgmKey, PinPolicy, Serial, TouchPolicy, YubiKey,
@@ -27,7 +28,7 @@ use crate::{
     IDENTITY_PREFIX, Recipient,
     error::Error,
     fl,
-    native::{mlkem768p256tag, p256tag},
+    native::{mlkem768p256tag, mlkem768x25519tag, p256tag},
     piv_data::SlotDataClassification,
     piv_p256,
     recipient::TAG_BYTES,
@@ -39,22 +40,37 @@ fn metadata_matches(
     reported: Option<&[u8]>,
     spki: &[u8],
 ) -> Result<bool, Error> {
-    if algorithm != yubikey::piv::SlotAlgorithmId::Asymmetric(AlgorithmId::EccP256) {
+    if !matches!(
+        algorithm,
+        yubikey::piv::SlotAlgorithmId::Asymmetric(AlgorithmId::EccP256 | AlgorithmId::X25519)
+    ) {
         return Ok(false);
     }
     Ok(reported.ok_or(Error::InvalidPivData)? == spki)
 }
 
+/// Normalizes the slot's subject public key for comparison, according to the
+/// recipient type derived from its certificate.
+fn subject_spki(
+    recipient: &Recipient,
+    spki: x509_cert::spki::SubjectPublicKeyInfoRef<'_>,
+) -> Result<Vec<u8>, Error> {
+    match recipient {
+        Recipient::MlKem768X25519Tag(_) => mlkem768x25519tag::storage::x25519_spki(spki),
+        _ => mlkem768p256tag::storage::p256_spki(spki),
+    }
+}
+
 fn checked_recipient(yubikey: &mut YubiKey, slot: SlotId, cert: &Certificate) -> Option<Recipient> {
     let result = (|| {
         let recipient = identify_recipient(cert).ok_or(Error::InvalidPivData)?;
-        let spki = mlkem768p256tag::storage::p256_spki(cert.subject_pki())?;
+        let spki = subject_spki(&recipient, cert.subject_pki())?;
         match yubikey::piv::metadata(yubikey, slot) {
             Ok(metadata) => {
                 let reported = metadata
                     .public
                     .as_ref()
-                    .map(|public| mlkem768p256tag::storage::p256_spki(public.owned_to_ref()))
+                    .map(|public| subject_spki(&recipient, public.owned_to_ref()))
                     .transpose()?;
                 if !metadata_matches(metadata.algorithm, reported.as_deref(), &spki)? {
                     return Err(Error::InvalidPivData);
@@ -90,10 +106,14 @@ pub(crate) fn hybrid_seed_is_missing(
     cert: &Certificate,
     recipient: &Recipient,
 ) -> bool {
-    if !matches!(recipient, Recipient::MlKem768P256Tag(_)) {
-        return false;
-    }
-    let classification = mlkem768p256tag::storage::p256_spki(cert.subject_pki()).and_then(|spki| {
+    let classification = match recipient {
+        Recipient::MlKem768P256Tag(_) => mlkem768p256tag::storage::p256_spki(cert.subject_pki()),
+        Recipient::MlKem768X25519Tag(_) => {
+            mlkem768x25519tag::storage::x25519_spki(cert.subject_pki())
+        }
+        _ => return false,
+    };
+    let classification = classification.and_then(|spki| {
         crate::piv_data::SlotData::classify(yubikey, SlotId::Retired(slot), &spki)
     });
     !has_hybrid_seed(classification.ok())
@@ -563,14 +583,19 @@ pub(crate) fn identify_recipient(cert: &Certificate) -> Option<Recipient> {
         return None;
     }
 
-    // The presence of the hybrid public-key extension selects the hybrid protocol. Do not
-    // fall back to P-256 if that extension is malformed or duplicated.
+    // The presence of the hybrid public-key extension selects the hybrid protocol; the
+    // classical component's algorithm selects the variant. Do not fall back to P-256 if
+    // that extension is malformed or duplicated.
     if extensions
         .iter()
         .any(|ext| ext.extn_id == mlkem768p256tag::storage::PUBLIC_KEY_EXTENSION_OID)
     {
-        return mlkem768p256tag::Recipient::from_certificate(cert)
-            .map(|recipient| Recipient::MlKem768P256Tag(Box::new(recipient)));
+        return match cert.subject_pki().algorithm.oid {
+            yubikey::piv::OID_X25519 => mlkem768x25519tag::Recipient::from_certificate(cert)
+                .map(|recipient| Recipient::MlKem768X25519Tag(Box::new(recipient))),
+            _ => mlkem768p256tag::Recipient::from_certificate(cert)
+                .map(|recipient| Recipient::MlKem768P256Tag(Box::new(recipient))),
+        };
     }
 
     p256tag::Recipient::from_certificate(cert).map(Recipient::P256Tag)
@@ -638,6 +663,14 @@ enum StubBinding {
         /// recognize v1 hybrid stanzas without reading the slot certificate.
         p256_tag: [u8; TAG_BYTES],
     },
+    /// Version 3: a hybrid-only X-Wing (ML-KEM-768 + X25519) identity.
+    TagXwing {
+        /// SHA-256 of the ML-KEM public key followed by the X25519 public key.
+        hybrid: [u8; 32],
+        /// First four bytes of SHA-256 of the X25519 public key alone. This lets us
+        /// recognize v1 hybrid stanzas without reading the slot certificate.
+        x25519_tag: [u8; TAG_BYTES],
+    },
 }
 
 impl StubBinding {
@@ -648,6 +681,10 @@ impl StubBinding {
             Recipient::MlKem768P256Tag(r) => Self::TagPq {
                 hybrid: r.stub_digest(),
                 p256_tag: r.static_tag(),
+            },
+            Recipient::MlKem768X25519Tag(r) => Self::TagXwing {
+                hybrid: r.stub_digest(),
+                x25519_tag: r.static_tag(),
             },
         }
     }
@@ -714,6 +751,10 @@ impl Stub {
                 hybrid: rest[..32].try_into().ok()?,
                 p256_tag: rest[32..].try_into().ok()?,
             },
+            [3, rest @ ..] if rest.len() == 32 + TAG_BYTES => StubBinding::TagXwing {
+                hybrid: rest[..32].try_into().ok()?,
+                x25519_tag: rest[32..].try_into().ok()?,
+            },
             _ => return None,
         };
         Some(Stub {
@@ -726,7 +767,9 @@ impl Stub {
 
     pub(crate) fn short_tag(&self) -> [u8; TAG_BYTES] {
         match self.binding {
-            StubBinding::Legacy(tag) | StubBinding::TagPq { p256_tag: tag, .. } => tag,
+            StubBinding::Legacy(tag)
+            | StubBinding::TagPq { p256_tag: tag, .. }
+            | StubBinding::TagXwing { x25519_tag: tag, .. } => tag,
             StubBinding::Tag(digest) => digest[..TAG_BYTES].try_into().unwrap(),
         }
     }
@@ -736,13 +779,20 @@ impl Stub {
     }
 
     pub(crate) fn is_hybrid(&self) -> bool {
-        matches!(self.binding, StubBinding::TagPq { .. })
+        matches!(
+            self.binding,
+            StubBinding::TagPq { .. } | StubBinding::TagXwing { .. }
+        )
     }
 
     pub(crate) fn v2_digest(&self, hybrid: bool) -> Option<&[u8; 32]> {
         match (&self.binding, hybrid) {
             (StubBinding::Tag(digest), false) => Some(digest),
-            (StubBinding::TagPq { hybrid: digest, .. }, true) => Some(digest),
+            (
+                StubBinding::TagPq { hybrid: digest, .. }
+                | StubBinding::TagXwing { hybrid: digest, .. },
+                true,
+            ) => Some(digest),
             _ => None,
         }
     }
@@ -761,6 +811,11 @@ impl Stub {
                 bytes.push(2);
                 bytes.extend_from_slice(&hybrid);
                 bytes.extend_from_slice(&p256_tag);
+            }
+            StubBinding::TagXwing { hybrid, x25519_tag } => {
+                bytes.push(3);
+                bytes.extend_from_slice(&hybrid);
+                bytes.extend_from_slice(&x25519_tag);
             }
         }
         bytes
@@ -928,7 +983,7 @@ pub(crate) struct Connection {
     pk: Recipient,
     slot: RetiredSlotId,
     identity_index: usize,
-    ml_kem_768_dk: Option<mlkem768p256tag::PqPrivateKey>,
+    ml_kem_768_dk: Option<DecapsulationKey<MlKem768>>,
     /// Why the ML-KEM private key could not be loaded, if that was attempted and failed.
     hybrid_key_error: Option<String>,
     cached_metadata: Option<Metadata>,
@@ -945,19 +1000,28 @@ impl Connection {
         Stub::new(self.yubikey.serial(), self.slot, &self.pk)
     }
 
-    pub(crate) fn ml_kem_768_dk(&mut self) -> Result<&mlkem768p256tag::PqPrivateKey, Error> {
+    pub(crate) fn ml_kem_768_dk(&mut self) -> Result<&DecapsulationKey<MlKem768>, Error> {
         if self.ml_kem_768_dk.is_none() {
-            let recipient = match &self.pk {
-                Recipient::MlKem768P256Tag(recipient) => recipient,
+            let result = match &self.pk {
+                Recipient::MlKem768P256Tag(recipient) => mlkem768p256tag::storage::load_private_key(
+                    &mut self.yubikey,
+                    SlotId::Retired(self.slot),
+                    self.cert.subject_pki(),
+                    recipient,
+                    self.cached_metadata.as_ref().and_then(|m| m.pin_policy),
+                ),
+                Recipient::MlKem768X25519Tag(recipient) => {
+                    mlkem768x25519tag::storage::load_private_key(
+                        &mut self.yubikey,
+                        SlotId::Retired(self.slot),
+                        self.cert.subject_pki(),
+                        recipient,
+                        self.cached_metadata.as_ref().and_then(|m| m.pin_policy),
+                    )
+                }
                 _ => return Err(Error::InvalidPivData),
             };
-            match mlkem768p256tag::storage::load_private_key(
-                &mut self.yubikey,
-                SlotId::Retired(self.slot),
-                self.cert.subject_pki(),
-                recipient,
-                self.cached_metadata.as_ref().and_then(|m| m.pin_policy),
-            ) {
+            match result {
                 Ok(dk) => self.ml_kem_768_dk = Some(dk),
                 Err(e) => {
                     // HPKE can only report that decapsulation failed, so keep the
@@ -989,7 +1053,10 @@ impl Connection {
                     message: fl!("plugin-err-yk-invalid-pin-policy"),
                 }));
             };
-            if matches!(self.pk, Recipient::MlKem768P256Tag(_)) {
+            if matches!(
+                self.pk,
+                Recipient::MlKem768P256Tag(_) | Recipient::MlKem768X25519Tag(_)
+            ) {
                 // Resolve the policies before VERIFY and use them for both prompting and
                 // loading the seed. No metadata query should come between VERIFY and ECDH.
                 // Certificates describe policy but cannot authorize access.
@@ -1055,6 +1122,17 @@ impl Connection {
         // uncompressed SEC-1 encoding.
         assert_eq!(epk_bytes.len(), 65);
 
+        self.ecdh(epk_bytes, AlgorithmId::EccP256)
+    }
+
+    pub(crate) fn x25519_ecdh(&mut self, epk_bytes: &[u8]) -> Result<yubikey::Buffer, ()> {
+        // The YubiKey API takes the ephemeral X25519 public key as 32 raw bytes.
+        assert_eq!(epk_bytes.len(), 32);
+
+        self.ecdh(epk_bytes, AlgorithmId::X25519)
+    }
+
+    fn ecdh(&mut self, epk_bytes: &[u8], algorithm: AlgorithmId) -> Result<yubikey::Buffer, ()> {
         // Check if the touch policy requires a touch.
         let needs_touch = match (
             self.cached_metadata.as_ref().and_then(|m| m.touch_policy),
@@ -1068,7 +1146,7 @@ impl Connection {
         let shared_secret = match decrypt_data(
             &mut self.yubikey,
             epk_bytes,
-            AlgorithmId::EccP256,
+            algorithm,
             SlotId::Retired(self.slot),
         ) {
             Ok(res) => res,
@@ -1226,23 +1304,25 @@ mod tests {
     #[test]
     fn metadata_compare_rejects_firmware_mismatches() {
         let expected = [1, 2, 3];
-        assert!(
-            metadata_matches(
-                SlotAlgorithmId::Asymmetric(AlgorithmId::EccP256),
-                Some(&expected),
-                &expected,
-            )
-            .unwrap()
-        );
+        for algorithm in [AlgorithmId::EccP256, AlgorithmId::X25519] {
+            assert!(
+                metadata_matches(
+                    SlotAlgorithmId::Asymmetric(algorithm),
+                    Some(&expected),
+                    &expected,
+                )
+                .unwrap()
+            );
+            assert!(
+                !metadata_matches(
+                    SlotAlgorithmId::Asymmetric(algorithm),
+                    Some(&[4, 5, 6]),
+                    &expected,
+                )
+                .unwrap()
+            );
+        }
         assert!(!metadata_matches(SlotAlgorithmId::PinPuk, Some(&expected), &expected,).unwrap());
-        assert!(
-            !metadata_matches(
-                SlotAlgorithmId::Asymmetric(AlgorithmId::EccP256),
-                Some(&[4, 5, 6]),
-                &expected,
-            )
-            .unwrap()
-        );
     }
 
     fn stub(binding: StubBinding) -> Stub {
@@ -1263,23 +1343,31 @@ mod tests {
                 hybrid: [9; 32],
                 p256_tag: [10; 4],
             }),
+            stub(StubBinding::TagXwing {
+                hybrid: [11; 32],
+                x25519_tag: [12; 4],
+            }),
         ];
-        let lengths = [9, 38, 42];
+        let lengths = [9, 38, 42, 42];
         for (stub, length) in stubs.iter().zip(lengths) {
             let encoded = stub.to_bytes();
             assert_eq!(encoded.len(), length);
-            match length {
-                9 => assert_eq!(encoded[5..], [7; 4]),
-                38 => {
+            match &stub.binding {
+                StubBinding::Legacy(tag) => assert_eq!(encoded[5..], *tag),
+                StubBinding::Tag(digest) => {
                     assert_eq!(encoded[5], 1);
-                    assert_eq!(encoded[6..], [8; 32]);
+                    assert_eq!(encoded[6..], *digest);
                 }
-                42 => {
+                StubBinding::TagPq { hybrid, p256_tag } => {
                     assert_eq!(encoded[5], 2);
-                    assert_eq!(encoded[6..38], [9; 32]);
-                    assert_eq!(encoded[38..], [10; 4]);
+                    assert_eq!(encoded[6..38], *hybrid);
+                    assert_eq!(encoded[38..], *p256_tag);
                 }
-                _ => unreachable!(),
+                StubBinding::TagXwing { hybrid, x25519_tag } => {
+                    assert_eq!(encoded[5], 3);
+                    assert_eq!(encoded[6..38], *hybrid);
+                    assert_eq!(encoded[38..], *x25519_tag);
+                }
             }
             assert_eq!(
                 Stub::from_bytes(&encoded, 0),
@@ -1301,7 +1389,7 @@ mod tests {
             for len in 0..=payload.len() {
                 assert_eq!(
                     Stub::from_bytes(&payload[..len], 0).is_some(),
-                    len == 9 || matches!((version, len), (1, 38) | (2, 42)),
+                    len == 9 || matches!((version, len), (1, 38) | (2, 42) | (3, 42)),
                     "version {version}, length {len}"
                 );
             }

@@ -125,7 +125,7 @@ impl fmt::Debug for Error {
                 f,
                 "err-invalid-identity-type",
                 kind = s.as_str(),
-                expected = "tag, tagpq",
+                expected = "tag, tagpq, mlkem768x25519",
             )?,
             Error::InvalidPinPolicy(s) => wlnfl!(
                 f,

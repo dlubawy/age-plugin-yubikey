@@ -35,7 +35,7 @@ env_logger = "0.11"
 gumdrop = "0.8"
 hex = "0.4"
 hkdf = "0.13"
-hpke = { version = "0.15.2", default-features = false, features = ["alloc", "nistp", "mlkem", "chacha"] }
+hpke = { version = "0.15.2", default-features = false, features = ["alloc", "nistp", "mlkem", "x25519", "chacha"] }
 log = "0.4"
 ml-kem = { version = "0.3", features = ["zeroize"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "pkcs8", "std"] }
@@ -60,6 +60,8 @@ sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 
 [dev-dependencies]
 flate2 = "1"
+shake = "0.1"
+x25519-dalek = "3"
 man = "0.3"
 tempfile = "3"
 test-with = { version = "0.16", default-features = false, features = ["executable"] }

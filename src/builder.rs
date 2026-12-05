@@ -20,7 +20,7 @@ use crate::{
     error::Error,
     fl,
     key::{self, Stub},
-    native::{mlkem768p256tag, p256tag},
+    native::{mlkem768p256tag, mlkem768x25519tag, p256tag},
     piv_data::SlotOccupancy,
     util::{Metadata, UsagePolicies},
 };
@@ -168,16 +168,28 @@ impl IdentityBuilder {
         )?;
 
         let (pending_identity, recipient) = identity_type.recipient(generated.owned_to_ref())?;
-        if let PendingIdentity::TagPq { dk_seed } = &pending_identity {
-            // manage() authenticated the PIN and management key. Publish the
-            // certificate only after the private component has been stored.
-            mlkem768p256tag::storage::store_private_key(
-                yubikey,
-                SlotId::Retired(slot),
-                generated.owned_to_ref(),
-                dk_seed,
-                policies.pin,
-            )?;
+        match &pending_identity {
+            PendingIdentity::Tag => {}
+            PendingIdentity::TagPq { dk_seed } => {
+                // manage() authenticated the PIN and management key. Publish the
+                // certificate only after the private component has been stored.
+                mlkem768p256tag::storage::store_private_key(
+                    yubikey,
+                    SlotId::Retired(slot),
+                    generated.owned_to_ref(),
+                    dk_seed,
+                    policies.pin,
+                )?;
+            }
+            PendingIdentity::MlKem768X25519Tag { dk_seed } => {
+                mlkem768x25519tag::storage::store_private_key(
+                    yubikey,
+                    SlotId::Retired(slot),
+                    generated.owned_to_ref(),
+                    dk_seed,
+                    policies.pin,
+                )?;
+            }
         }
         let stub = Stub::new(yubikey.serial(), slot, &recipient);
 
@@ -202,7 +214,7 @@ impl IdentityBuilder {
                 .interact()?;
             yubikey.verify_pin(pin.as_bytes())?;
         }
-        if policies.touch == TouchPolicy::Never || identity_type == IdentityType::TagPq {
+        if policies.touch == TouchPolicy::Never || identity_type.unsigned_certificate() {
             // No need to touch YubiKey
         } else {
             eprintln!("{}", fl!("builder-touch-yk"));
@@ -211,7 +223,7 @@ impl IdentityBuilder {
         let pq_extension = pending_identity.extension(&recipient);
         let subject = certificate_subject(&name).map_err(Error::Build)?;
         let validity = Validity::infinity().map_err(Error::Build)?;
-        let cert = if identity_type == IdentityType::TagPq {
+        let cert = if identity_type.unsigned_certificate() {
             use x509_cert::ext::ToExtension;
             let mut extensions = vec![policies.to_extension(&subject, &[]).map_err(Error::Build)?];
             extensions.extend(pq_extension);
@@ -250,6 +262,7 @@ impl IdentityBuilder {
 pub(crate) enum IdentityType {
     Tag,
     TagPq,
+    MlKem768X25519Tag,
 }
 
 impl FromStr for IdentityType {
@@ -259,6 +272,7 @@ impl FromStr for IdentityType {
         match s {
             "tag" => Ok(Self::Tag),
             "tagpq" => Ok(Self::TagPq),
+            "mlkem768x25519" => Ok(Self::MlKem768X25519Tag),
             _ => Err(Error::InvalidIdentityType(s.into())),
         }
     }
@@ -269,14 +283,22 @@ impl fmt::Display for IdentityType {
         match self {
             IdentityType::Tag => write!(f, "tag"),
             IdentityType::TagPq => write!(f, "tagpq"),
+            IdentityType::MlKem768X25519Tag => write!(f, "mlkem768x25519"),
         }
     }
 }
 
 impl IdentityType {
+    /// Whether generating this identity performs no on-device private-key operations,
+    /// so its certificate is issued unsigned and no touch is required.
+    fn unsigned_certificate(self) -> bool {
+        matches!(self, Self::TagPq | Self::MlKem768X25519Tag)
+    }
+
     fn algorithm(self) -> AlgorithmId {
         match self {
-            Self::Tag | Self::TagPq { .. } => AlgorithmId::EccP256,
+            Self::Tag | Self::TagPq => AlgorithmId::EccP256,
+            Self::MlKem768X25519Tag => AlgorithmId::X25519,
         }
     }
 
@@ -308,6 +330,24 @@ impl IdentityType {
                     )),
                 ))
             }
+
+            Self::MlKem768X25519Tag => {
+                // Generate the PQ half of the identity; the X25519 keypair stays on
+                // the YubiKey.
+                let mut dk_seed = Zeroizing::new([0; 64]);
+                SysRng
+                    .try_fill_bytes(&mut dk_seed[..])
+                    .map_err(|error| Error::Io(io::Error::other(error)))?;
+                let (_, ek_pq) = mlkem768x25519tag::expand_pq_key(&dk_seed);
+
+                Ok((
+                    PendingIdentity::MlKem768X25519Tag { dk_seed },
+                    Recipient::MlKem768X25519Tag(Box::new(
+                        mlkem768x25519tag::Recipient::from_spki(spki, ek_pq)
+                            .expect("YubiKey generates a valid pubkey"),
+                    )),
+                ))
+            }
         }
     }
 }
@@ -315,6 +355,7 @@ impl IdentityType {
 enum PendingIdentity {
     Tag,
     TagPq { dk_seed: Zeroizing<[u8; 64]> },
+    MlKem768X25519Tag { dk_seed: Zeroizing<[u8; 64]> },
 }
 
 impl PendingIdentity {
@@ -327,6 +368,16 @@ impl PendingIdentity {
                     critical: true,
                     extn_value: x509_cert::der::asn1::OctetString::new(
                         mlkem768p256tag::storage::public_key_der(recipient),
+                    )
+                    .expect("fixed-size public key"),
+                })
+            }
+            (Self::MlKem768X25519Tag { .. }, Recipient::MlKem768X25519Tag(recipient)) => {
+                Some(x509_cert::ext::Extension {
+                    extn_id: mlkem768p256tag::storage::PUBLIC_KEY_EXTENSION_OID,
+                    critical: true,
+                    extn_value: x509_cert::der::asn1::OctetString::new(
+                        mlkem768x25519tag::storage::public_key_der(recipient),
                     )
                     .expect("fixed-size public key"),
                 })

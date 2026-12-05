@@ -8,7 +8,7 @@ use hpke::{Deserializable, Kem, Serializable};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use yubikey::{Serial, piv::RetiredSlotId};
 
-use super::{StanzaVersion, mlkem768p256tag, p256tag};
+use super::{StanzaVersion, mlkem768p256tag, mlkem768x25519tag, p256tag};
 use crate::{key, plugin::SupportedStanza, recipient::Recipient};
 
 trait TaggedRecipient {
@@ -106,6 +106,45 @@ impl TaggedRecipient for mlkem768p256tag::Recipient {
     ) -> [u8; 4] {
         match Self::recipient(pk) {
             Recipient::MlKem768P256Tag(recipient) => recipient.stanza_tag(enc, version),
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl TaggedRecipient for mlkem768x25519tag::Recipient {
+    type Kem = hpke::kem::XWing;
+    type Line = mlkem768x25519tag::RecipientLine;
+
+    fn recipient(pk: &<Self::Kem as Kem>::PublicKey) -> Recipient {
+        Recipient::MlKem768X25519Tag(Box::new(Self::from_bytes(&pk.to_bytes()).unwrap()))
+    }
+
+    fn parse(stanza: Stanza) -> Option<Result<Self::Line, ()>> {
+        Self::Line::from_stanza(&stanza)
+    }
+
+    fn unwrap_file_key(
+        line: &Self::Line,
+        sk: &<Self::Kem as Kem>::PrivateKey,
+    ) -> Result<FileKey, ()> {
+        line.unwrap_file_key_internal::<Self::Kem>(sk)
+    }
+
+    fn tag(version: StanzaVersion) -> &'static str {
+        version.mlkem768x25519tag_recipient_tag()
+    }
+
+    fn info(version: StanzaVersion) -> &'static str {
+        version.mlkem768x25519tag_salt()
+    }
+
+    fn stanza_tag(
+        pk: &<Self::Kem as Kem>::PublicKey,
+        enc: &<Self::Kem as Kem>::EncappedKey,
+        version: StanzaVersion,
+    ) -> [u8; 4] {
+        match Self::recipient(pk) {
+            Recipient::MlKem768X25519Tag(recipient) => recipient.stanza_tag(enc, version),
             _ => unreachable!(),
         }
     }
@@ -284,6 +323,11 @@ fn mlkem768p256tag_round_trip() {
 }
 
 #[test]
+fn mlkem768x25519tag_round_trip() {
+    round_trip::<mlkem768x25519tag::Recipient>();
+}
+
+#[test]
 fn p256tag_malformed_stanzas() {
     malformed_stanzas::<p256tag::Recipient>();
 }
@@ -291,6 +335,11 @@ fn p256tag_malformed_stanzas() {
 #[test]
 fn mlkem768p256tag_malformed_stanzas() {
     malformed_stanzas::<mlkem768p256tag::Recipient>();
+}
+
+#[test]
+fn mlkem768x25519tag_malformed_stanzas() {
+    malformed_stanzas::<mlkem768x25519tag::Recipient>();
 }
 
 #[test]
@@ -311,6 +360,33 @@ fn hybrid_v2_tag_covers_post_quantum_key() {
     mixed_pq.copy_from_slice(other_pq);
     let mixed_pk = <HybridKem as hpke::Kem>::PublicKey::from_bytes(&mixed_bytes).unwrap();
     let other = <mlkem768p256tag::Recipient as TaggedRecipient>::recipient(&mixed_pk);
+    assert_eq!(recipient.static_tag(), other.static_tag());
+
+    let file_key = FileKey::init_with_mut(|key| key.fill(7));
+    let line: Stanza = recipient.wrap_file_key(&file_key);
+    let line = SupportedStanza::parse(line).unwrap().ok().unwrap();
+    assert!(line.matches_stub(&stub(&recipient)));
+    assert!(!line.matches_stub(&stub(&other)));
+}
+
+#[test]
+fn xwing_v2_tag_covers_post_quantum_key() {
+    type HybridKem = hpke::kem::XWing;
+    let (_, pk) = HybridKem::gen_keypair_with_rng(&mut UnwrapErr(SysRng));
+    let (_, other_pk) = HybridKem::gen_keypair_with_rng(&mut UnwrapErr(SysRng));
+    let recipient = <mlkem768x25519tag::Recipient as TaggedRecipient>::recipient(&pk);
+
+    // Keep the X25519 portion unchanged while replacing the opaque PQ portion. This
+    // exercises the wire encoding rather than relying on fields of the HPKE key type.
+    let mut mixed_bytes = pk.to_bytes().to_vec();
+    let other_bytes = other_pk.to_bytes();
+    let ec_bytes = 32;
+    let pq_bytes = mixed_bytes.len() - ec_bytes;
+    let (mixed_pq, _) = mixed_bytes.split_at_mut(pq_bytes);
+    let (other_pq, _) = other_bytes.split_at(other_bytes.len() - ec_bytes);
+    mixed_pq.copy_from_slice(other_pq);
+    let mixed_pk = <HybridKem as hpke::Kem>::PublicKey::from_bytes(&mixed_bytes).unwrap();
+    let other = <mlkem768x25519tag::Recipient as TaggedRecipient>::recipient(&mixed_pk);
     assert_eq!(recipient.static_tag(), other.static_tag());
 
     let file_key = FileKey::init_with_mut(|key| key.fill(7));

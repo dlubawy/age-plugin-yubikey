@@ -21,6 +21,10 @@ to 0.3.0 are beta releases.
   application data object, following the C2SP `piv-data` and `piv-hybrid`
   specifications. The seed is sealed with a PIN-protected key unless the PIN
   policy is `never`, and the slot certificate only contains public keys.
+- `mlkem768x25519` identity type, an X-Wing (`age1tagpq1..`) hybrid of
+  ML-KEM-768 with an X25519 keypair that is generated on and never leaves the
+  YubiKey. Encryption produces `mlkem768x25519tagv2` stanzas; decryption also
+  accepts the earlier `mlkem768x25519tag` stanzas.
 
 ### Changed
 - MSRV is now 1.89.0.

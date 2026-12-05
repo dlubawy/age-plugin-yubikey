@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     PLUGIN_NAME,
-    native::{mlkem768p256tag, p256tag},
+    native::{mlkem768p256tag, mlkem768x25519tag, p256tag},
     piv_p256,
     util::Metadata,
 };
@@ -17,6 +17,7 @@ pub(crate) enum Recipient {
     PivP256(piv_p256::Recipient),
     P256Tag(p256tag::Recipient),
     MlKem768P256Tag(Box<mlkem768p256tag::Recipient>),
+    MlKem768X25519Tag(Box<mlkem768x25519tag::Recipient>),
 }
 
 impl fmt::Display for Recipient {
@@ -25,6 +26,7 @@ impl fmt::Display for Recipient {
             Recipient::PivP256(recipient) => recipient.fmt(f),
             Recipient::P256Tag(recipient) => recipient.fmt(f),
             Recipient::MlKem768P256Tag(recipient) => recipient.fmt(f),
+            Recipient::MlKem768X25519Tag(recipient) => recipient.fmt(f),
         }
     }
 }
@@ -35,9 +37,16 @@ impl Recipient {
         match plugin_name {
             PLUGIN_NAME => piv_p256::Recipient::from_bytes(bytes).map(Self::PivP256),
             p256tag::PLUGIN_NAME => p256tag::Recipient::from_bytes(bytes).map(Self::P256Tag),
+            // Both hybrid variants share the tagpq HRP; their public-key lengths
+            // (1249 vs 1216 bytes) are enforced by each parser.
             mlkem768p256tag::PLUGIN_NAME => mlkem768p256tag::Recipient::from_bytes(bytes)
                 .map(Box::new)
-                .map(Self::MlKem768P256Tag),
+                .map(Self::MlKem768P256Tag)
+                .or_else(|| {
+                    mlkem768x25519tag::Recipient::from_bytes(bytes)
+                        .map(Box::new)
+                        .map(Self::MlKem768X25519Tag)
+                }),
             _ => None,
         }
     }
@@ -63,6 +72,7 @@ impl Recipient {
             Recipient::PivP256(recipient) => recipient.tag(),
             Recipient::P256Tag(recipient) => recipient.static_tag(),
             Recipient::MlKem768P256Tag(recipient) => recipient.static_tag(),
+            Recipient::MlKem768X25519Tag(recipient) => recipient.static_tag(),
         }
     }
 
@@ -71,6 +81,7 @@ impl Recipient {
             Recipient::PivP256(recipient) => recipient.wrap_file_key(file_key).into(),
             Recipient::P256Tag(recipient) => recipient.wrap_file_key(file_key).into(),
             Recipient::MlKem768P256Tag(recipient) => recipient.wrap_file_key(file_key).into(),
+            Recipient::MlKem768X25519Tag(recipient) => recipient.wrap_file_key(file_key).into(),
         }
     }
 }

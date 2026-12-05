@@ -52,6 +52,12 @@ Only use a binary you trust with the test token and its PIN.
   rather than a sealed entry. For each
   identity, wrap random file keys via both the public recipient and the identity
   stub, then decrypt them. Also check that unrelated stanzas are ignored.
+- Force-replace the test identity with `--type mlkem768x25519` (PIN `always`).
+  Check that its certificate carries an X25519 subject public key and the
+  piv-hybrid ML-KEM extension, and that its slot object contains a sealed
+  private key bound to the certificate's X25519 key. Wrap random file keys via
+  both the public recipient and the identity stub, then decrypt them; the
+  stanzas must use the `mlkem768x25519tagv2` tag.
 
 One slot is sufficient: the runner cleans and reuses it. Supply a second slot
 (e.g. `--empty-slot 4,5`) to exercise two identities coexisting. To check an

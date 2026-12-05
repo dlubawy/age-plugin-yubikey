@@ -9,7 +9,7 @@ use std::io;
 
 use crate::{
     PLUGIN_NAME, Recipient, fl, key,
-    native::{mlkem768p256tag, p256tag},
+    native::{mlkem768p256tag, mlkem768x25519tag, p256tag},
     piv_p256,
 };
 
@@ -84,7 +84,12 @@ impl RecipientPluginV1 for RecipientPlugin {
         let mut families = self
             .recipients
             .iter()
-            .map(|recipient| matches!(recipient, Recipient::MlKem768P256Tag(_)))
+            .map(|recipient| {
+                matches!(
+                    recipient,
+                    Recipient::MlKem768P256Tag(_) | Recipient::MlKem768X25519Tag(_)
+                )
+            })
             .chain(
                 self.yubikeys
                     .iter()
@@ -141,7 +146,10 @@ impl RecipientPluginV1 for RecipientPlugin {
                 .iter()
                 .chain(yk_recipients.iter())
                 .all(|recipient| {
-                    matches!(recipient, Recipient::MlKem768P256Tag(_)) == self.advertised_pq
+                    matches!(
+                        recipient,
+                        Recipient::MlKem768P256Tag(_) | Recipient::MlKem768X25519Tag(_)
+                    ) == self.advertised_pq
                 });
         Ok(if !yk_errors.is_empty() {
             Err(yk_errors)
@@ -319,6 +327,7 @@ pub(crate) enum SupportedStanza {
     PivP256(piv_p256::RecipientLine),
     P256Tag(p256tag::RecipientLine),
     MlKem768P256Tag(mlkem768p256tag::RecipientLine),
+    MlKem768X25519Tag(mlkem768x25519tag::RecipientLine),
 }
 
 impl SupportedStanza {
@@ -327,6 +336,10 @@ impl SupportedStanza {
             .map(|res| res.map(Self::PivP256))
             .or_else(|| {
                 p256tag::RecipientLine::from_stanza(&stanza).map(|res| res.map(Self::P256Tag))
+            })
+            .or_else(|| {
+                mlkem768x25519tag::RecipientLine::from_stanza(&stanza)
+                    .map(|res| res.map(Self::MlKem768X25519Tag))
             })
             .or_else(|| {
                 mlkem768p256tag::RecipientLine::from_stanza(stanza)
@@ -342,6 +355,7 @@ impl SupportedStanza {
             }
             SupportedStanza::P256Tag(line) => line.matches_stub(stub),
             SupportedStanza::MlKem768P256Tag(line) => line.matches_stub(stub),
+            SupportedStanza::MlKem768X25519Tag(line) => line.matches_stub(stub),
         }
     }
 
@@ -350,6 +364,7 @@ impl SupportedStanza {
             SupportedStanza::PivP256(line) => line.unwrap_file_key(conn),
             SupportedStanza::P256Tag(line) => line.unwrap_file_key(conn),
             SupportedStanza::MlKem768P256Tag(line) => line.unwrap_file_key(conn),
+            SupportedStanza::MlKem768X25519Tag(line) => line.unwrap_file_key(conn),
         }
     }
 }

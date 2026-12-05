@@ -8,6 +8,7 @@ use sha2::Sha256;
 use crate::key::Connection;
 
 pub(crate) mod mlkem768p256tag;
+pub(crate) mod mlkem768x25519tag;
 pub(crate) mod p256tag;
 
 #[cfg(test)]
